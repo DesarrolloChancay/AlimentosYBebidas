@@ -2760,6 +2760,11 @@ class InspeccionesController:
                     {
                         "id": inspeccion.id,
                         "fecha": inspeccion.fecha.isoformat(),
+                        "hora_inicio": (
+                            inspeccion.hora_inicio.strftime("%H:%M")
+                            if inspeccion.hora_inicio
+                            else inspeccion.created_at.strftime("%H:%M")
+                        ),
                         "establecimiento": inspeccion.establecimiento.nombre,
                         "inspector": f"{inspeccion.inspector.nombre} {inspeccion.inspector.apellido or ''}".strip(),
                         "encargado": (
@@ -3302,6 +3307,35 @@ class InspeccionesController:
                 evaluaciones_unicas
             )
 
+            # Listas para los modales de "Críticos" y "Observados" (Bloque E, 10/07)
+            items_criticos_fallados = []
+            items_observados = []
+            puntos_extra_criticos = 0
+            puntos_extra_observados = 0
+            for evaluacion in evaluaciones_unicas:
+                detalle_item = evaluacion.get("detalle")
+                if not detalle_item or detalle_item.get("rating") is None:
+                    continue
+                rating = detalle_item["rating"]
+                riesgo = evaluacion.get("riesgo")
+                puntaje_minimo_item = evaluacion.get("puntaje_minimo") or 0
+                config_item = InspeccionesController._obtener_configuracion_calificacion(riesgo)
+                item_resumen = {
+                    "codigo": evaluacion.get("codigo"),
+                    "descripcion": evaluacion.get("descripcion"),
+                    "riesgo": riesgo,
+                    "rating": rating,
+                    "etiqueta": evaluacion.get("etiquetas_calificacion", {}).get(rating, str(rating)),
+                    "puntos_extra": rating - puntaje_minimo_item,
+                    "porcentaje": config_item["porcentaje_por_rating"].get(rating),
+                }
+                if riesgo == "Crítico" and rating == evaluacion.get("puntaje_maximo"):
+                    items_criticos_fallados.append(item_resumen)
+                    puntos_extra_criticos += rating - puntaje_minimo_item
+                elif riesgo != "Crítico" and rating != evaluacion.get("puntaje_minimo"):
+                    items_observados.append(item_resumen)
+                    puntos_extra_observados += rating - puntaje_minimo_item
+
             # Obtener evidencias
             evidencias = EvidenciaInspeccion.query.filter_by(
                 inspeccion_id=inspeccion_id
@@ -3331,7 +3365,16 @@ class InspeccionesController:
                 ],
                 "items_calificados": resumen_calculado["items_calificados"],
                 "total_items": resumen_calculado["total_items"],
-                "calificacion_global": resumen_calculado["calificacion_global"],
+                "calificacion_cualitativa": InspeccionesController._calcular_calificacion_global(
+                    resumen_calculado["puntaje_total"],
+                    resumen_calculado["items_calificados"],
+                    resumen_calculado["puntos_criticos_perdidos"],
+                ),
+                "items_criticos_fallados": items_criticos_fallados,
+                "items_observados": items_observados,
+                "total_observados": len(items_observados),
+                "puntos_extra_criticos": puntos_extra_criticos,
+                "puntos_extra_observados": puntos_extra_observados,
                 "hora_inicio": (
                     inspeccion.hora_inicio.strftime("%H:%M")
                     if inspeccion.hora_inicio
@@ -4134,6 +4177,21 @@ class InspeccionesController:
 
             cambios_plan_semanal = False
 
+            # Bulk query: cantidad de items calificados por inspección (evita N+1)
+            ids_periodo = [insp.id for insp in inspecciones_periodo]
+            items_por_inspeccion = {}
+            if ids_periodo:
+                conteos = (
+                    db.session.query(
+                        InspeccionDetalle.inspeccion_id,
+                        func.count(InspeccionDetalle.id)
+                    )
+                    .filter(InspeccionDetalle.inspeccion_id.in_(ids_periodo))
+                    .group_by(InspeccionDetalle.inspeccion_id)
+                    .all()
+                )
+                items_por_inspeccion = {insp_id: cnt for insp_id, cnt in conteos}
+
             for establecimiento in establecimientos:
                 nombre_sanitizado = (
                     establecimiento.nombre[:150]
@@ -4155,6 +4213,53 @@ class InspeccionesController:
                 promedio_calificacion = (
                     sum(calificaciones) / len(calificaciones) if calificaciones else 0
                 )
+
+                # Detalle de cada inspección realizada en el periodo (para explicar "1/5", "20%", etc. en el dashboard)
+                inspecciones_realizadas_detalle = [
+                    {
+                        "id": insp.id,
+                        "fecha": insp.fecha.isoformat() if insp.fecha else None,
+                        "hora_inicio": (
+                            insp.hora_inicio.strftime("%H:%M")
+                            if insp.hora_inicio
+                            else None
+                        ),
+                        "puntaje_total": (
+                            round(insp.puntaje_total)
+                            if insp.puntaje_total is not None
+                            else None
+                        ),
+                        "calificacion": (
+                            InspeccionesController._calcular_calificacion_global(
+                                insp.puntaje_total,
+                                items_por_inspeccion.get(insp.id, 0),
+                                insp.puntos_criticos_perdidos or 0,
+                            )
+                            if insp.puntaje_total is not None
+                            else None
+                        ),
+                    }
+                    for insp in sorted(
+                        inspecciones_establecimiento, key=lambda i: (i.fecha, i.created_at)
+                    )
+                ]
+
+                # Calificación de la inspección más reciente del establecimiento
+                insp_reciente = max(
+                    inspecciones_establecimiento,
+                    key=lambda i: (i.fecha, i.created_at),
+                    default=None
+                )
+                if insp_reciente and insp_reciente.puntaje_total is not None:
+                    items_calc = items_por_inspeccion.get(insp_reciente.id, 0)
+                    criticos_fallados = insp_reciente.puntos_criticos_perdidos or 0
+                    calificacion_reciente = InspeccionesController._calcular_calificacion_global(
+                        insp_reciente.puntaje_total, items_calc, criticos_fallados
+                    )
+                    puntaje_reciente = round(insp_reciente.puntaje_total)
+                else:
+                    calificacion_reciente = None
+                    puntaje_reciente = None
 
                 if periodo_tipo == "mensual":
                     meta_periodo = 0
@@ -4197,6 +4302,10 @@ class InspeccionesController:
                     ),
                     "porcentaje_cumplimiento_meta": int(porcentaje_cumplimiento_meta),
                     "promedio_calificacion": int(promedio_calificacion),
+                    "calificacion_reciente": calificacion_reciente,
+                    "puntaje_reciente": puntaje_reciente,
+                    "inspeccion_reciente_id": insp_reciente.id if insp_reciente else None,
+                    "inspecciones_realizadas_detalle": inspecciones_realizadas_detalle,
                     "estado": (
                         "completo"
                         if total_inspecciones >= meta_periodo
@@ -4766,15 +4875,15 @@ class InspeccionesController:
             if user_role not in [ROL_INSPECTOR, ROL_AYUDANTE_INSPECTOR, ROL_ADMINISTRADOR]:
                 return jsonify({"error": "No autorizado"}), 403
 
-            # Obtener inspecciones en_proceso de los últimos 7 días
-            fecha_limite = datetime.now().date() - timedelta(days=7)
+            # Solo mostrar inspecciones en_proceso del día actual
+            hoy = datetime.now().date()
 
             inspecciones = db.session.query(Inspeccion)\
                 .join(Establecimiento, Inspeccion.establecimiento_id == Establecimiento.id)\
                 .join(Usuario, Inspeccion.inspector_id == Usuario.id)\
                 .filter(
                     Inspeccion.estado == 'en_proceso',
-                    Inspeccion.fecha >= fecha_limite
+                    Inspeccion.fecha == hoy
                 ).order_by(Inspeccion.fecha.desc(), Inspeccion.created_at.desc()).all()
 
             inspecciones_data = []
@@ -4813,6 +4922,11 @@ class InspeccionesController:
                         'es_actual': es_propia
                     },
                     'fecha': inspeccion.fecha.strftime('%Y-%m-%d'),
+                    'hora_inicio': (
+                        inspeccion.hora_inicio.strftime('%H:%M')
+                        if inspeccion.hora_inicio
+                        else inspeccion.created_at.strftime('%H:%M')
+                    ),
                     'created_at': inspeccion.created_at.strftime('%Y-%m-%d %H:%M'),
                     'progreso': {
                         'completados': items_completados,
@@ -5302,6 +5416,60 @@ class InspeccionesController:
 
         except Exception as e:
             raise Exception(f"Error obteniendo items detallados del establecimiento: {str(e)}")
+
+    @staticmethod
+    def _calcular_calificacion_global(puntaje_total, items_calificados, criticos_fallados=0):
+        """Devuelve EXCELENTE/MUY BIEN/REGULAR/MALO según puntos extra sobre el mínimo.
+
+        Umbrales confirmados por Alfredo (llamada 10/07): Excelente 0-1, Muy bien 2-6,
+        Regular 7-14, Malo >14. Si hay algún ítem crítico fallado, nunca puede salir
+        Excelente ni Muy bien (bloqueo explícito, aunque un crítico fallado ya suma +7
+        y empuja a Regular/Malo por el umbral solo).
+        """
+        puntos_extra = max(0, round(puntaje_total) - items_calificados)
+
+        if criticos_fallados > 0:
+            return "REGULAR" if puntos_extra <= 14 else "MALO"
+
+        if puntos_extra <= 1:
+            return "EXCELENTE"
+        elif puntos_extra <= 6:
+            return "MUY BIEN"
+        elif puntos_extra <= 14:
+            return "REGULAR"
+        else:
+            return "MALO"
+
+    @staticmethod
+    def descartar_inspeccion(inspeccion_id):
+        """Elimina una inspección en_proceso del día actual. Solo el dueño o admin."""
+        try:
+            user_role = session.get("user_role")
+            current_user_id = session.get("user_id")
+
+            inspeccion = Inspeccion.query.get(inspeccion_id)
+            if not inspeccion:
+                return jsonify({"error": "Inspección no encontrada"}), 404
+
+            if inspeccion.estado != 'en_proceso':
+                return jsonify({"error": "Solo se pueden descartar inspecciones en proceso"}), 400
+
+            hoy = datetime.now().date()
+            if inspeccion.fecha != hoy:
+                return jsonify({"error": "Solo se pueden descartar inspecciones del día actual"}), 400
+
+            if user_role != ROL_ADMINISTRADOR and inspeccion.inspector_id != current_user_id:
+                return jsonify({"error": "No tienes permiso para descartar esta inspección"}), 403
+
+            InspeccionDetalle.query.filter_by(inspeccion_id=inspeccion_id).delete()
+            db.session.delete(inspeccion)
+            db.session.commit()
+
+            return jsonify({"success": True, "message": "Inspección descartada"})
+
+        except Exception as e:
+            db.session.rollback()
+            return jsonify({"error": f"Error al descartar inspección: {str(e)}"}), 500
 
     @staticmethod
     def obtener_items_disponibles_para_establecimiento(establecimiento_id, query=None, plantilla_id=None):
